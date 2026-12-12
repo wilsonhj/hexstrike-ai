@@ -16,6 +16,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+# The server creates its data directory at import time: keep tests out of ~/.hexstrike.
+os.environ.setdefault("HEXSTRIKE_DATA_DIR", tempfile.mkdtemp(prefix="hexstrike-test-data-"))
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_PATH = REPO_ROOT / "hexstrike_server.py"
 sys.path.insert(0, str(REPO_ROOT))
@@ -100,7 +103,8 @@ class TestAuth(unittest.TestCase):
                 self.assertEqual(response.status_code, 401, value)
 
     def test_command_allowed_with_token(self):
-        with mock.patch.object(hs, "API_TOKEN", "test-secret"):
+        with mock.patch.object(hs, "API_TOKEN", "test-secret"), \
+                mock.patch.dict(os.environ, {"HEXSTRIKE_ALLOW_RAW_EXEC": "1"}):
             response = self.client.post(
                 "/api/command",
                 json={"command": "echo hexstrike-auth-ok", "use_cache": False},
@@ -174,7 +178,8 @@ class TestFileContainment(unittest.TestCase):
     def test_python_execute_endpoint_refuses_escaping_filename(self):
         target = Path(self.tmp.name) / "planted.py"
         client = hs.app.test_client()
-        with mock.patch.object(hs, "API_TOKEN", ""):
+        with mock.patch.object(hs, "API_TOKEN", ""), \
+                mock.patch.dict(os.environ, {"HEXSTRIKE_ALLOW_RAW_EXEC": "1"}):
             response = client.post("/api/python/execute", headers={"Host": "localhost"},
                                    json={"script": "print(1)", "filename": str(target)})
         self.assertNotEqual(response.status_code, 200)
@@ -196,7 +201,8 @@ class TestStartup(unittest.TestCase):
     """Run the module as __main__ with Flask.run patched to see what it binds."""
 
     def _start(self, argv, env):
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("HEXSTRIKE_")}
+        clean = {k: v for k, v in os.environ.items()
+                 if not k.startswith("HEXSTRIKE_") or k == "HEXSTRIKE_DATA_DIR"}
         clean.update(env)
         with mock.patch.dict(os.environ, clean, clear=True), \
                 mock.patch.object(sys, "argv", [str(SERVER_PATH), *argv]), \
