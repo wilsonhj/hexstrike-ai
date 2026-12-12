@@ -33,6 +33,8 @@ import ipaddress
 import pickle
 import base64
 import queue
+import shlex
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional
@@ -131,6 +133,117 @@ def contained_path(base_dir: Path, name: str) -> Path:
     if path != base and base not in path.parents:
         raise ValueError(f"Path escapes {base}: {name}")
     return path
+
+def command_argv(command: str, allow_shell: bool = False):
+    """What to hand Popen: the raw string for the opt-in shell, else an argv list.
+
+    Splitting with shlex keeps quoted arguments together but gives ;, |, &&,
+    $(), backticks and redirects no meaning, so request data interpolated into
+    a command line can add arguments but never another command.
+    """
+    if allow_shell:
+        return command
+    argv = shlex.split(command)
+    if not argv:
+        raise ValueError("Empty command")
+    return argv
+
+# ----------------------------------------------------------------------------
+# Private data directory: scratch scripts, tool output, managed files and venvs
+# live under one 0700 directory instead of fixed names in world-writable /tmp,
+# where another local user could pre-create or symlink them.
+# ----------------------------------------------------------------------------
+
+def _private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.lstat(path)
+    if not os.path.isdir(path) or os.path.islink(path) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Refusing to use {path}: not a directory owned by this user")
+    os.chmod(path, 0o700)
+    return path
+
+DATA_DIR = _private_dir(Path(os.environ.get("HEXSTRIKE_DATA_DIR") or Path.home() / ".hexstrike").expanduser().resolve())
+SCRATCH_DIR = _private_dir(DATA_DIR / "scratch")
+OUTPUT_ROOT = _private_dir(DATA_DIR / "output")
+
+def scratch_file(content: str, suffix: str = "") -> str:
+    """Write content to a new, uniquely named 0600 file and return its path."""
+    fd, path = tempfile.mkstemp(suffix=suffix, prefix="hexstrike_", dir=SCRATCH_DIR)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(content)
+    return path
+
+def output_path(name: Optional[str], default_name: str) -> str:
+    """Resolve a client-chosen output file or directory inside OUTPUT_ROOT.
+
+    Raises ValueError for absolute paths or '..' that leave OUTPUT_ROOT.
+    """
+    path = contained_path(OUTPUT_ROOT, name or default_name)
+    if path == OUTPUT_ROOT.resolve():
+        raise ValueError("Output path must name a file or directory inside the output root")
+    return str(path)
+
+# ----------------------------------------------------------------------------
+# Opt-in raw execution. These endpoints, or these fields of them, run an
+# arbitrary shell command, Python script or debugger script (gdb `shell`,
+# r2 `!`). A prompt-injected model holding the token could use them to run
+# anything, so they are off unless the operator sets HEXSTRIKE_ALLOW_RAW_EXEC=1.
+# ----------------------------------------------------------------------------
+
+RAW_EXEC_ENDPOINTS = {
+    "/api/command",
+    "/api/process/execute-async",
+    "/api/python/execute",
+    "/api/python/install",
+    "/api/error-handling/execute-with-recovery",
+}
+RAW_EXEC_FIELDS = {
+    "/api/tools/pwntools": ("script_content",),
+    "/api/tools/angr": ("script_content",),
+    "/api/tools/gdb": ("commands", "script_file"),
+    "/api/tools/gdb-peda": ("commands",),
+    "/api/tools/radare2": ("commands",),
+}
+
+def raw_exec_enabled() -> bool:
+    return os.environ.get("HEXSTRIKE_ALLOW_RAW_EXEC", "") == "1"
+
+# Fields that name the thing a tool acts on. They go last on a command line,
+# so a leading '-' would turn them into options (e.g. nmap -iL/etc/passwd),
+# and a newline would start a new command in tools that read scripts.
+TARGET_FIELDS = (
+    "target", "url", "domain", "host", "hostname", "ip", "binary", "binary_path",
+    "file_path", "input_file", "target_binary", "target_host", "libc_path", "module",
+)
+
+_VERSION_SPEC = r"(?:==|!=|<=|>=|~=|<|>)\s*[A-Za-z0-9.*+!_-]+"
+PIP_REQUIREMENT_RE = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"      # project name
+    r"(?:\[[A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*\])?"  # [extras]
+    rf"(?:\s*{_VERSION_SPEC}(?:\s*,\s*{_VERSION_SPEC})*)?"  # version specifiers
+)
+
+def invalid_script_value(value: Any) -> bool:
+    """True for a value that would break out of its line in a generated tool script."""
+    return isinstance(value, str) and any(c in value for c in "\r\n\x00")
+
+def invalid_target_value(value: Any) -> bool:
+    return isinstance(value, str) and (value.startswith("-") or invalid_script_value(value))
+
+@app.before_request
+def guard_request_body():
+    """Refuse raw execution unless enabled, and option-like or multi-line targets."""
+    raw_fields = RAW_EXEC_FIELDS.get(request.path)
+    body = request.get_json(silent=True) if request.method == "POST" else None
+    body = body if isinstance(body, dict) else {}
+    if not raw_exec_enabled() and (
+        request.path in RAW_EXEC_ENDPOINTS or (raw_fields and any(body.get(f) for f in raw_fields))
+    ):
+        return jsonify({"error": "Raw command/script execution is disabled on this server. "
+                                 "Set HEXSTRIKE_ALLOW_RAW_EXEC=1 when starting it to allow it."}), 403
+    for name in TARGET_FIELDS:
+        if invalid_target_value(body.get(name)):
+            return jsonify({"error": f"Invalid {name}: must not start with '-' or contain line breaks or NUL"}), 400
 
 # ============================================================================
 # MODERN VISUAL ENGINE (v2.0 ENHANCEMENT)
@@ -1325,7 +1438,7 @@ class IntelligentDecisionEngine:
             params["timeout"] = 600
 
         # Set output directory
-        params["output_dir"] = f"/tmp/autorecon_{profile.target.replace('.', '_')}"
+        params["output_dir"] = "autorecon_" + re.sub(r"[^A-Za-z0-9_-]", "_", profile.target)
 
         return params
 
@@ -1418,7 +1531,7 @@ class IntelligentDecisionEngine:
 
         # Set output format and directory
         params["output_format"] = "json"
-        params["output_dir"] = f"/tmp/prowler_{params['provider']}"
+        params["output_dir"] = f"prowler_{params['provider']}"
 
         return params
 
@@ -1435,7 +1548,7 @@ class IntelligentDecisionEngine:
             params["profile"] = context["aws_profile"]
 
         # Set report directory
-        params["report_dir"] = f"/tmp/scout-suite_{params['provider']}"
+        params["report_dir"] = f"scout-suite_{params['provider']}"
 
         return params
 
@@ -5267,7 +5380,8 @@ class EnhancedProcessManager:
         self.monitor_thread = threading.Thread(target=self._monitor_system, daemon=True)
         self.monitor_thread.start()
 
-    def execute_command_async(self, command: str, context: Dict[str, Any] = None) -> str:
+    def execute_command_async(self, command: str, context: Dict[str, Any] = None,
+                              allow_shell: bool = False) -> str:
         """Execute command asynchronously using process pool"""
         task_id = f"cmd_{int(time.time() * 1000)}_{hash(command) % 10000}"
 
@@ -5283,12 +5397,14 @@ class EnhancedProcessManager:
             task_id,
             self._execute_command_internal,
             command,
-            context or {}
+            context or {},
+            allow_shell=allow_shell
         )
 
         return task_id
 
-    def _execute_command_internal(self, command: str, context: Dict[str, Any]) -> Dict[str, Any]:
+    def _execute_command_internal(self, command: str, context: Dict[str, Any],
+                                  allow_shell: bool = False) -> Dict[str, Any]:
         """Internal command execution with enhanced monitoring"""
         start_time = time.time()
 
@@ -5304,8 +5420,9 @@ class EnhancedProcessManager:
 
             # Execute command
             process = subprocess.Popen(
-                command,
-                shell=True,
+                command_argv(command, allow_shell),
+                shell=allow_shell,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -5739,9 +5856,8 @@ class ProcessManager:
 class PythonEnvironmentManager:
     """Manage Python virtual environments and dependencies"""
 
-    def __init__(self, base_dir: str = "/tmp/hexstrike_envs"):
-        self.base_dir = Path(base_dir)
-        self.base_dir.mkdir(exist_ok=True)
+    def __init__(self, base_dir: Optional[str] = None):
+        self.base_dir = _private_dir(Path(base_dir) if base_dir else DATA_DIR / "envs")
 
     def create_venv(self, env_name: str) -> Path:
         """Create a new virtual environment"""
@@ -5759,7 +5875,7 @@ class PythonEnvironmentManager:
         pip_path = env_path / "bin" / "pip"
 
         try:
-            result = subprocess.run([str(pip_path), "install", package],
+            result = subprocess.run([str(pip_path), "install", "--", package],
                                   capture_output=True, text=True, timeout=300)
             if result.returncode == 0:
                 logger.info(f"📦 Installed package {package} in {env_name}")
@@ -6819,9 +6935,15 @@ telemetry = TelemetryCollector()
 class EnhancedCommandExecutor:
     """Enhanced command executor with caching, progress tracking, and better output handling"""
 
-    def __init__(self, command: str, timeout: int = COMMAND_TIMEOUT):
+    def __init__(self, command: str, timeout: int = COMMAND_TIMEOUT, stdin_data: Optional[str] = None,
+                 cwd: Optional[str] = None, allow_shell: bool = False):
         self.command = command
         self.timeout = timeout
+        self.stdin_data = stdin_data
+        self.cwd = cwd
+        # Only the opt-in raw-exec endpoints may hand a string to /bin/sh;
+        # everything else is split into argv so request data is never shell syntax.
+        self.allow_shell = allow_shell
         self.process = None
         self.stdout_data = ""
         self.stderr_data = ""
@@ -6910,10 +7032,12 @@ class EnhancedCommandExecutor:
 
         try:
             self.process = subprocess.Popen(
-                self.command,
-                shell=True,
+                command_argv(self.command, self.allow_shell),
+                shell=self.allow_shell,
+                stdin=subprocess.PIPE if self.stdin_data is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                cwd=self.cwd,
                 text=True,
                 bufsize=1
             )
@@ -6931,6 +7055,13 @@ class EnhancedCommandExecutor:
             self.stderr_thread.daemon = True
             self.stdout_thread.start()
             self.stderr_thread.start()
+
+            if self.stdin_data is not None:
+                try:
+                    self.process.stdin.write(self.stdin_data)
+                    self.process.stdin.close()
+                except BrokenPipeError:
+                    pass
 
             # Start progress tracking in a separate thread
             progress_thread = threading.Thread(target=self._show_progress, args=(self.timeout,))
@@ -8669,9 +8800,17 @@ cve_intelligence = CVEIntelligenceManager()
 exploit_generator = AIExploitGenerator()
 vulnerability_correlator = VulnerabilityCorrelator()
 
-def execute_command(command: str, use_cache: bool = True) -> Dict[str, Any]:
+def execute_command(command: str, use_cache: bool = True, *, stdin_data: Optional[str] = None,
+                    cwd: Optional[str] = None, timeout: int = COMMAND_TIMEOUT,
+                    allow_shell: bool = False) -> Dict[str, Any]:
     """
-    Execute a shell command with enhanced features
+    Execute a command with enhanced features.
+
+    The command string is split with shlex and run without a shell, so quotes
+    group arguments but ;, |, $(), backticks and redirects are passed through
+    as literal text. Feed input with stdin_data and set the directory with cwd
+    instead of piping or cd-ing. allow_shell is for the opt-in raw-exec
+    endpoints only.
 
     Args:
         command: The command to execute
@@ -8680,20 +8819,22 @@ def execute_command(command: str, use_cache: bool = True) -> Dict[str, Any]:
     Returns:
         A dictionary containing the stdout, stderr, return code, and metadata
     """
+    cache_params = {"stdin": stdin_data, "cwd": cwd, "shell": allow_shell}
 
     # Check cache first
     if use_cache:
-        cached_result = cache.get(command, {})
+        cached_result = cache.get(command, cache_params)
         if cached_result:
             return cached_result
 
     # Execute command
-    executor = EnhancedCommandExecutor(command)
+    executor = EnhancedCommandExecutor(command, timeout=timeout, stdin_data=stdin_data,
+                                       cwd=cwd, allow_shell=allow_shell)
     result = executor.execute()
 
     # Cache successful results
     if use_cache and result.get("success", False):
-        cache.set(command, {}, result)
+        cache.set(command, cache_params, result)
 
     return result
 
@@ -8964,9 +9105,8 @@ def _determine_operation_type(tool_name: str) -> str:
 class FileOperationsManager:
     """Handle file operations with security and validation"""
 
-    def __init__(self, base_dir: str = "/tmp/hexstrike_files"):
-        self.base_dir = Path(base_dir)
-        self.base_dir.mkdir(exist_ok=True)
+    def __init__(self, base_dir: Optional[str] = None):
+        self.base_dir = _private_dir(Path(base_dir) if base_dir else DATA_DIR / "files")
         self.max_file_size = 100 * 1024 * 1024  # 100MB
 
     def create_file(self, filename: str, content: str, binary: bool = False) -> Dict[str, Any]:
@@ -9186,7 +9326,8 @@ def generic_command():
                 "error": "Command parameter is required"
             }), 400
 
-        result = execute_command(command, use_cache=use_cache)
+        # Reached only with HEXSTRIKE_ALLOW_RAW_EXEC=1 (see guard_request_body).
+        result = execute_command(command, use_cache=use_cache, allow_shell=True)
         return jsonify(result)
     except Exception as e:
         logger.error(f"💥 Error in command endpoint: {str(e)}")
@@ -9985,10 +10126,8 @@ def execute_httpx_scan(target, params):
     """Execute httpx scan with optimized parameters"""
     try:
         additional_args = params.get('additional_args', '-tech-detect -status-code')
-        # Use shell command with pipe for httpx
-        cmd = f"echo {target} | httpx {additional_args}"
-
-        return execute_command(cmd)
+        # httpx reads targets from stdin
+        return execute_command(f"httpx {additional_args}", stdin_data=f"{target}\n")
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -10533,7 +10672,10 @@ def prowler():
         profile = params.get("profile", "default")
         region = params.get("region", "")
         checks = params.get("checks", "")
-        output_dir = params.get("output_dir", "/tmp/prowler_output")
+        try:
+            output_dir = output_path(params.get("output_dir"), "prowler_output")
+        except ValueError as e:
+            return jsonify({"error": f"Invalid output_dir: {e}"}), 400
         output_format = params.get("output_format", "json")
         additional_args = params.get("additional_args", "")
 
@@ -10623,7 +10765,10 @@ def scout_suite():
         params = request.json
         provider = params.get("provider", "aws")  # aws, azure, gcp, aliyun, oci
         profile = params.get("profile", "default")
-        report_dir = params.get("report_dir", "/tmp/scout-suite")
+        try:
+            report_dir = output_path(params.get("report_dir"), "scout-suite")
+        except ValueError as e:
+            return jsonify({"error": f"Invalid report_dir: {e}"}), 400
         services = params.get("services", "")
         exceptions = params.get("exceptions", "")
         additional_args = params.get("additional_args", "")
@@ -10716,24 +10861,18 @@ def pacu():
 
         commands.append("exit")
 
-        # Create command file
-        command_file = "/tmp/pacu_commands.txt"
-        with open(command_file, "w") as f:
-            f.write("\n".join(commands))
+        # Each value becomes one line of Pacu's command stream; a line break
+        # inside one would smuggle in extra Pacu commands.
+        if any(invalid_script_value(v) for v in (session_name, modules, data_services, regions)):
+            return jsonify({"error": "Pacu parameters must not contain line breaks or NUL"}), 400
 
-        command = f"pacu < {command_file}"
+        command = "pacu"
 
         if additional_args:
             command += f" {additional_args}"
 
         logger.info(f"☁️  Starting Pacu AWS exploitation")
-        result = execute_command(command)
-
-        # Cleanup
-        try:
-            os.remove(command_file)
-        except:
-            pass
+        result = execute_command(command, stdin_data="\n".join(commands) + "\n")
 
         logger.info(f"📊 Pacu exploitation completed")
         return jsonify(result)
@@ -10828,7 +10967,10 @@ def docker_bench_security():
         params = request.json
         checks = params.get("checks", "")  # Specific checks to run
         exclude = params.get("exclude", "")  # Checks to exclude
-        output_file = params.get("output_file", "/tmp/docker-bench-results.json")
+        try:
+            output_file = output_path(params.get("output_file"), "docker-bench-results.json")
+        except ValueError as e:
+            return jsonify({"error": f"Invalid output_file: {e}"}), 400
         additional_args = params.get("additional_args", "")
 
         command = "docker-bench-security"
@@ -11098,16 +11240,23 @@ def metasploit():
                 "error": "Module parameter is required"
             }), 400
 
+        if not isinstance(options, dict):
+            return jsonify({"error": "Options must be an object"}), 400
+        # Each value is one line of the resource script; a line break would
+        # append arbitrary msfconsole commands (including <ruby> blocks).
+        if invalid_script_value(module) or any(
+            invalid_script_value(str(k)) or invalid_script_value(str(v)) for k, v in options.items()
+        ):
+            return jsonify({"error": "Module and options must not contain line breaks or NUL"}), 400
+
         # Create an MSF resource script
         resource_content = f"use {module}\n"
         for key, value in options.items():
             resource_content += f"set {key} {value}\n"
         resource_content += "exploit\n"
 
-        # Save resource script to a temporary file
-        resource_file = "/tmp/mcp_msf_resource.rc"
-        with open(resource_file, "w") as f:
-            f.write(resource_content)
+        # Save resource script to a private, uniquely named file
+        resource_file = scratch_file(resource_content, suffix=".rc")
 
         command = f"msfconsole -q -r {resource_file}"
 
@@ -11664,7 +11813,10 @@ def autorecon():
     try:
         params = request.json
         target = params.get("target", "")
-        output_dir = params.get("output_dir", "/tmp/autorecon")
+        try:
+            output_dir = output_path(params.get("output_dir"), "autorecon")
+        except ValueError as e:
+            return jsonify({"error": f"Invalid output_dir: {e}"}), 400
         port_scans = params.get("port_scans", "top-100-ports")
         service_scans = params.get("service_scans", "default")
         heartbeat = params.get("heartbeat", 60)
@@ -11768,25 +11920,25 @@ def rpcclient():
         # Build authentication string
         auth_string = ""
         if username and password:
-            auth_string = f"-U {username}%{password}"
+            auth_string = f"-U {shlex.quote(f'{username}%{password}')}"
         elif username:
-            auth_string = f"-U {username}"
+            auth_string = f"-U {shlex.quote(username)}"
         else:
             auth_string = "-U ''"  # Anonymous
 
         if domain:
-            auth_string += f" -W {domain}"
+            auth_string += f" -W {shlex.quote(domain)}"
 
-        # Create command sequence
-        command_sequence = commands.replace(";", "\n")
+        # rpcclient reads its commands from stdin, one per line
+        command_sequence = commands.replace(";", "\n") + "\n"
 
-        command = f"echo -e '{command_sequence}' | rpcclient {auth_string} {target}"
+        command = f"rpcclient {auth_string} {target}"
 
         if additional_args:
             command += f" {additional_args}"
 
         logger.info(f"🔍 Starting rpcclient: {target}")
-        result = execute_command(command)
+        result = execute_command(command, stdin_data=command_sequence)
         logger.info(f"📊 rpcclient completed for {target}")
         return jsonify(result)
     except Exception as e:
@@ -12016,10 +12168,9 @@ def gdb():
         if script_file:
             command += f" -x {script_file}"
 
+        temp_script = None
         if commands:
-            temp_script = "/tmp/gdb_commands.txt"
-            with open(temp_script, "w") as f:
-                f.write(commands)
+            temp_script = scratch_file(commands, suffix=".gdb")
             command += f" -x {temp_script}"
 
         if additional_args:
@@ -12030,10 +12181,10 @@ def gdb():
         logger.info(f"🔧 Starting GDB analysis: {binary}")
         result = execute_command(command)
 
-        if commands and os.path.exists("/tmp/gdb_commands.txt"):
+        if temp_script:
             try:
-                os.remove("/tmp/gdb_commands.txt")
-            except:
+                os.remove(temp_script)
+            except OSError:
                 pass
 
         logger.info(f"📊 GDB analysis completed for {binary}")
@@ -12060,9 +12211,7 @@ def radare2():
             }), 400
 
         if commands:
-            temp_script = "/tmp/r2_commands.txt"
-            with open(temp_script, "w") as f:
-                f.write(commands)
+            temp_script = scratch_file(commands, suffix=".r2")
             command = f"r2 -i {temp_script} -q {binary}"
         else:
             command = f"r2 -q {binary}"
@@ -12073,10 +12222,10 @@ def radare2():
         logger.info(f"🔧 Starting Radare2 analysis: {binary}")
         result = execute_command(command)
 
-        if commands and os.path.exists("/tmp/r2_commands.txt"):
+        if commands:
             try:
-                os.remove("/tmp/r2_commands.txt")
-            except:
+                os.remove(temp_script)
+            except OSError:
                 pass
 
         logger.info(f"📊 Radare2 analysis completed for {binary}")
@@ -12306,7 +12455,11 @@ def ghidra():
             return jsonify({"error": "Binary parameter is required"}), 400
 
         # Create Ghidra project directory
-        project_dir = f"/tmp/ghidra_projects/{project_name}"
+        try:
+            project_dir = str(contained_path(_private_dir(DATA_DIR / "ghidra_projects"),
+                                             project_name or "hexstrike_analysis"))
+        except ValueError as e:
+            return jsonify({"error": f"Invalid project_name: {e}"}), 400
         os.makedirs(project_dir, exist_ok=True)
 
         # Base Ghidra command for headless analysis
@@ -12345,13 +12498,14 @@ def pwntools():
             logger.warning("🔧 Pwntools called without script content or target binary")
             return jsonify({"error": "Script content or target binary is required"}), 400
 
-        # Create temporary Python script
-        script_file = "/tmp/pwntools_exploit.py"
+        try:
+            target_port = int(target_port or 0)
+        except (TypeError, ValueError):
+            return jsonify({"error": "target_port must be an integer"}), 400
 
         if script_content:
-            # Use provided script content
-            with open(script_file, "w") as f:
-                f.write(script_content)
+            # Use provided script content (only reachable with HEXSTRIKE_ALLOW_RAW_EXEC=1)
+            script_file = scratch_file(script_content, suffix=".py")
         else:
             # Generate basic exploit template
             template = f"""#!/usr/bin/env python3
@@ -12363,9 +12517,9 @@ context.os = 'linux'
 context.log_level = 'info'
 
 # Target configuration
-binary = '{target_binary}' if '{target_binary}' else None
-host = '{target_host}' if '{target_host}' else None
-port = {target_port} if {target_port} else None
+binary = {str(target_binary)!r} or None
+host = {str(target_host)!r} or None
+port = {target_port} or None
 
 # Exploit logic
 if binary:
@@ -12381,8 +12535,7 @@ else:
 # Basic interaction
 p.interactive()
 """
-            with open(script_file, "w") as f:
-                f.write(template)
+            script_file = scratch_file(template, suffix=".py")
 
         command = f"python3 {script_file}"
 
@@ -12430,6 +12583,13 @@ def one_gadget():
         logger.error(f"💥 Error in one_gadget endpoint: {str(e)}")
         return jsonify({"error": f"Server error: {str(e)}"}), 500
 
+def find_libc_database_dir() -> Optional[str]:
+    """Where libc-database is installed, or None."""
+    for candidate in (Path("/opt/libc-database"), Path.home() / "libc-database"):
+        if candidate.is_dir():
+            return str(candidate)
+    return None
+
 @app.route("/api/tools/libc-database", methods=["POST"])
 def libc_database():
     """Execute libc-database for libc identification and offset lookup"""
@@ -12448,23 +12608,24 @@ def libc_database():
             logger.warning("🔧 libc-database called without libc_id for dump/download")
             return jsonify({"error": "libc_id parameter is required for dump/download actions"}), 400
 
-        # Navigate to libc-database directory (assuming it's installed)
-        base_command = "cd /opt/libc-database 2>/dev/null || cd ~/libc-database 2>/dev/null || echo 'libc-database not found'"
-
         if action == "find":
-            command = f"{base_command} && ./find {symbols}"
+            command = f"./find {symbols}"
         elif action == "dump":
-            command = f"{base_command} && ./dump {libc_id}"
+            command = f"./dump {libc_id}"
         elif action == "download":
-            command = f"{base_command} && ./download {libc_id}"
+            command = f"./download {libc_id}"
         else:
             return jsonify({"error": f"Invalid action: {action}"}), 400
 
         if additional_args:
             command += f" {additional_args}"
 
+        libc_dir = find_libc_database_dir()
+        if not libc_dir:
+            return jsonify({"error": "libc-database not found in /opt/libc-database or ~/libc-database"}), 404
+
         logger.info(f"🔧 Starting libc-database {action}: {symbols or libc_id}")
-        result = execute_command(command)
+        result = execute_command(command, cwd=libc_dir)
         logger.info(f"📊 libc-database {action} completed")
         return jsonify(result)
     except Exception as e:
@@ -12500,14 +12661,12 @@ def gdb_peda():
 
         # Create command script
         if commands:
-            temp_script = "/tmp/gdb_peda_commands.txt"
             peda_commands = f"""
 source ~/peda/peda.py
 {commands}
 quit
 """
-            with open(temp_script, "w") as f:
-                f.write(peda_commands)
+            temp_script = scratch_file(peda_commands, suffix=".gdb")
             command += f" -x {temp_script}"
         else:
             # Default PEDA initialization
@@ -12521,10 +12680,10 @@ quit
         result = execute_command(command)
 
         # Cleanup
-        if commands and os.path.exists("/tmp/gdb_peda_commands.txt"):
+        if commands:
             try:
-                os.remove("/tmp/gdb_peda_commands.txt")
-            except:
+                os.remove(temp_script)
+            except OSError:
                 pass
 
         logger.info(f"📊 GDB-PEDA analysis completed")
@@ -12549,12 +12708,16 @@ def angr():
             logger.warning("🔧 angr called without binary parameter")
             return jsonify({"error": "Binary parameter is required"}), 400
 
-        # Create angr script
-        script_file = "/tmp/angr_analysis.py"
+        # Addresses are inserted into generated Python, so they must be integers.
+        try:
+            find_addr = int(str(find_address), 0) if find_address else None
+            avoid_addrs = [int(a.strip(), 0) for a in str(avoid_addresses).split(",") if a.strip()]
+        except ValueError:
+            return jsonify({"error": "find_address and avoid_addresses must be integers (e.g. 0x401000)"}), 400
 
         if script_content:
-            with open(script_file, "w") as f:
-                f.write(script_content)
+            # Only reachable with HEXSTRIKE_ALLOW_RAW_EXEC=1
+            script_file = scratch_file(script_content, suffix=".py")
         else:
             # Generate basic angr template
             template = f"""#!/usr/bin/env python3
@@ -12562,8 +12725,9 @@ import angr
 import sys
 
 # Load binary
-project = angr.Project('{binary}', auto_load_libs=False)
-print(f"Loaded binary: {binary}")
+BINARY = {str(binary)!r}
+project = angr.Project(BINARY, auto_load_libs=False)
+print("Loaded binary:", BINARY)
 print(f"Architecture: {{project.arch}}")
 print(f"Entry point: {{hex(project.entry)}}")
 
@@ -12575,8 +12739,8 @@ state = project.factory.entry_state()
 simgr = project.factory.simulation_manager(state)
 
 # Find and avoid addresses
-find_addr = {find_address if find_address else 'None'}
-avoid_addrs = {avoid_addresses.split(',') if avoid_addresses else '[]'}
+find_addr = {find_addr!r}
+avoid_addrs = {avoid_addrs!r}
 
 if find_addr:
     simgr.explore(find=find_addr, avoid=avoid_addrs)
@@ -12601,8 +12765,7 @@ for func_addr, func in cfg.functions.items():
     print(f"Function: {func.name} at {hex(func_addr)}")
 """
 
-            with open(script_file, "w") as f:
-                f.write(template)
+            script_file = scratch_file(template, suffix=".py")
 
         command = f"python3 {script_file}"
 
@@ -13234,15 +13397,19 @@ def anew():
             return jsonify({"error": "Input data is required"}), 400
 
         if output_file:
-            command = f"echo '{input_data}' | anew {output_file}"
+            try:
+                output_file = output_path(output_file, "anew.txt")
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 400
+            command = f"anew {shlex.quote(output_file)}"
         else:
-            command = f"echo '{input_data}' | anew"
+            command = "anew"
 
         if additional_args:
             command += f" {additional_args}"
 
         logger.info("📝 Starting anew data processing")
-        result = execute_command(command)
+        result = execute_command(command, stdin_data=f"{input_data}\n")
         logger.info("📊 anew data processing completed")
         return jsonify(result)
     except Exception as e:
@@ -13262,13 +13429,13 @@ def qsreplace():
             logger.warning("🌐 qsreplace called without URLs")
             return jsonify({"error": "URLs parameter is required"}), 400
 
-        command = f"echo '{urls}' | qsreplace '{replacement}'"
+        command = f"qsreplace {shlex.quote(replacement)}"
 
         if additional_args:
             command += f" {additional_args}"
 
         logger.info("🔄 Starting qsreplace parameter replacement")
-        result = execute_command(command)
+        result = execute_command(command, stdin_data=f"{urls}\n")
         logger.info("📊 qsreplace parameter replacement completed")
         return jsonify(result)
     except Exception as e:
@@ -13289,7 +13456,7 @@ def uro():
             logger.warning("🌐 uro called without URLs")
             return jsonify({"error": "URLs parameter is required"}), 400
 
-        command = f"echo '{urls}' | uro"
+        command = "uro"
 
         if whitelist:
             command += f" --whitelist {whitelist}"
@@ -13301,7 +13468,7 @@ def uro():
             command += f" {additional_args}"
 
         logger.info("🔍 Starting uro URL filtering")
-        result = execute_command(command)
+        result = execute_command(command, stdin_data=f"{urls}\n")
         logger.info("📊 uro URL filtering completed")
         return jsonify(result)
     except Exception as e:
@@ -13727,7 +13894,7 @@ class BrowserAgent:
             time.sleep(wait_time)
 
             # Take screenshot
-            screenshot_path = f"/tmp/hexstrike_screenshot_{int(time.time())}.png"
+            screenshot_path = str(SCRATCH_DIR / f"screenshot_{int(time.time() * 1000)}.png")
             self.driver.save_screenshot(screenshot_path)
             self.screenshots.append(screenshot_path)
 
@@ -14229,7 +14396,7 @@ def browser_agent_endpoint():
                     400,
                 )
 
-            screenshot_path = f"/tmp/hexstrike_screenshot_{int(time.time())}.png"
+            screenshot_path = str(SCRATCH_DIR / f"screenshot_{int(time.time() * 1000)}.png")
             browser_agent.driver.save_screenshot(screenshot_path)
 
             return jsonify(
@@ -14518,6 +14685,10 @@ def install_python_package():
 
         if not package:
             return jsonify({"error": "Package name is required"}), 400
+        if not PIP_REQUIREMENT_RE.fullmatch(str(package)):
+            # A name like --index-url=..., -r file, a URL or a path would let the
+            # caller pick what code pip runs; only index package names are allowed.
+            return jsonify({"error": "Package must be a plain name, optionally with [extras] and version specifiers"}), 400
 
         logger.info(f"📦 Installing Python package: {package} in env {env_name}")
         success = env_manager.install_package(env_name, package)
@@ -15321,7 +15492,10 @@ def foremost():
     try:
         params = request.json
         input_file = params.get("input_file", "")
-        output_dir = params.get("output_dir", "/tmp/foremost_output")
+        try:
+            output_dir = output_path(params.get("output_dir"), "foremost_output")
+        except ValueError as e:
+            return jsonify({"error": f"Invalid output_dir: {e}"}), 400
         file_types = params.get("file_types", "")
         additional_args = params.get("additional_args", "")
 
@@ -15509,7 +15683,7 @@ def hakrawler():
             }), 400
 
         # Build command for standard Kali Linux hakrawler (hakluke version)
-        command = f"echo '{url}' | hakrawler -d {depth}"
+        command = f"hakrawler -d {depth}"
 
         if forms:
             command += " -s"  # Show sources (includes forms)
@@ -15523,7 +15697,7 @@ def hakrawler():
             command += f" {additional_args}"
 
         logger.info(f"🕷️ Starting Hakrawler crawling: {url}")
-        result = execute_command(command)
+        result = execute_command(command, stdin_data=f"{url}\n")
         logger.info(f"📊 Hakrawler crawling completed")
         return jsonify(result)
     except Exception as e:
@@ -16509,7 +16683,7 @@ def ctf_forensics_analyzer():
                     elif tool == "zsteg":
                         steg_result = subprocess.run([tool, '-a', file_path], capture_output=True, text=True, timeout=30)
                     elif tool == "outguess":
-                        steg_result = subprocess.run([tool, '-r', file_path, '/tmp/outguess_output'], capture_output=True, text=True, timeout=30)
+                        steg_result = subprocess.run([tool, '-r', file_path, scratch_file('', suffix='.outguess')], capture_output=True, text=True, timeout=30)
 
                     if steg_result.returncode == 0 and steg_result.stdout.strip():
                         results["steganography_results"].append({
@@ -16746,7 +16920,8 @@ def execute_command_async():
             return jsonify({"error": "Command parameter is required"}), 400
 
         # Execute command asynchronously
-        task_id = enhanced_process_manager.execute_command_async(command, context)
+        # Reached only with HEXSTRIKE_ALLOW_RAW_EXEC=1 (see guard_request_body).
+        task_id = enhanced_process_manager.execute_command_async(command, context, allow_shell=True)
 
         logger.info(f"🚀 Async command execution started | Task ID: {task_id}")
         return jsonify({
